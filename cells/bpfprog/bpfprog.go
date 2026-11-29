@@ -25,6 +25,7 @@ import (
 	"github.com/waldh4ri/zygarde/internal/core"
 	"github.com/waldh4ri/zygarde/internal/fdowner"
 	"github.com/waldh4ri/zygarde/internal/fsutil"
+	"github.com/waldh4ri/zygarde/internal/kmem"
 )
 
 // Cell compares three views of the loaded eBPF programs:
@@ -44,6 +45,10 @@ func (*Cell) Description() string {
 }
 
 func (*Cell) Supported(env *core.Env) error {
+	if useMemory(env) {
+		// No program iterator (before Linux 5.9): read prog_idr from kernel memory.
+		return memorySupported(env)
+	}
 	if err := env.RequireBTFType("bpf_iter__bpf_prog", "the BPF program iterator (Linux 5.9+)"); err != nil {
 		return err
 	}
@@ -91,19 +96,80 @@ func (*Cell) Run(ctx context.Context, env *core.Env, rec *core.Recorder) error {
 	if err := bpfutil.SetTarget(env, spec); err != nil {
 		return err
 	}
-	var objs objects
-	if err := bpfutil.Load(env, spec, &objs); err != nil {
-		return err
-	}
-	defer objs.Close()
 
-	tr, err := traceEnumeration(&objs)
-	if err != nil {
-		return err
+	// The kernel's program list: the BPF program iterator, or prog_idr read
+	// from kernel memory. selfID is a program of zygarde's that both views
+	// must show.
+	var kernelView func() (map[uint32]bpfprogProgInfo, error)
+	var selfID uint32
+	selfHelpers := []string{"bpf_seq_write"} // the iterator program writes its records
+	view := "BPF program iterator"
+	own := map[uint32]bool{}
+	var tr *tracer
+	if useMemory(env) {
+		l, err := newProgLayout(env.BTF)
+		if err != nil {
+			return err
+		}
+		ks, err := env.Kallsyms()
+		if err != nil {
+			return core.SkipSymbols(err)
+		}
+		idr, ok := ks.Addr("prog_idr")
+		if !ok {
+			return core.Skip("prog_idr is not in /proc/kallsyms")
+		}
+		mem, err := kmem.Open(env)
+		if err != nil {
+			return err
+		}
+		defer mem.Close()
+		selfID = mem.ProgramID()
+		// The memory reader reads memory; before 5.5 cilium/ebpf turns
+		// bpf_probe_read_kernel() into the legacy bpf_probe_read().
+		selfHelpers = []string{"bpf_probe_read_kernel", "bpf_probe_read"}
+		view = "program table (prog_idr, memory)"
+		kernelView = func() (map[uint32]bpfprogProgInfo, error) { return memoryProgs(mem, l, idr) }
+		if core.HasBTFType(env.BTF, "btf_trace_sys_enter") && env.RequireUserMemoryReads() == nil {
+			var objs struct {
+				BpfEnter   *ebpf.Program `ebpf:"bpf_enter"`
+				BpfExit    *ebpf.Program `ebpf:"bpf_exit"`
+				EnumEvents *ebpf.Map     `ebpf:"enum_events"`
+				Inflight   *ebpf.Map     `ebpf:"inflight"`
+			}
+			if err := bpfutil.Load(env, spec, &objs); err != nil {
+				return err
+			}
+			defer func() {
+				objs.BpfEnter.Close()
+				objs.BpfExit.Close()
+				objs.EnumEvents.Close()
+				objs.Inflight.Close()
+			}()
+			if tr, err = traceEnumeration(objs.BpfEnter, objs.BpfExit, objs.EnumEvents, own, rec); err != nil {
+				return err
+			}
+			defer tr.Close()
+		} else {
+			rec.Limit("bpf() results not checked at syscall exit: that needs BTF-typed raw tracepoints (Linux 5.5+)")
+		}
+	} else {
+		var objs objects
+		if err := bpfutil.Load(env, spec, &objs); err != nil {
+			return err
+		}
+		defer objs.Close()
+		if tr, err = traceEnumeration(objs.BpfEnter, objs.BpfExit, objs.EnumEvents, own, rec); err != nil {
+			return err
+		}
+		defer tr.Close()
+		if selfID, err = bpfutil.ProgramID(objs.DumpBpfProg); err != nil {
+			return err
+		}
+		kernelView = func() (map[uint32]bpfprogProgInfo, error) { return kernelProgs(&objs) }
 	}
-	defer tr.Close()
 
-	before, err := kernelProgs(&objs)
+	before, err := kernelView()
 	if err != nil {
 		return err
 	}
@@ -114,7 +180,7 @@ func (*Cell) Run(ctx context.Context, env *core.Env, rec *core.Recorder) error {
 	if err != nil {
 		return err
 	}
-	after, err := kernelProgs(&objs)
+	after, err := kernelView()
 	if err != nil {
 		return err
 	}
@@ -124,25 +190,15 @@ func (*Cell) Run(ctx context.Context, env *core.Env, rec *core.Recorder) error {
 		enumSet[id] = true
 	}
 
-	// Canary: our own iterator program must show up in both views.
-	selfID, err := bpfutil.ProgramID(objs.DumpBpfProg)
-	if err != nil {
-		return err
-	}
+	// Canary: a program of zygarde's must show up in both views.
 	name := fmt.Sprintf("program #%d", selfID)
 	_, inKernel := before[selfID]
-	rec.Canary(name, "BPF program iterator", inKernel)
+	rec.Canary(name, view, inKernel)
 	rec.Canary(name, "BPF_PROG_GET_NEXT_ID enumeration", enumSet[selfID])
 
 	// zygarde's own programs are left out of the inventory and recorded in footprint.
-	own := map[uint32]bool{selfID: true}
+	own[selfID] = true
 	rec.Footprint("bpf_prog_id", strconv.FormatUint(uint64(selfID), 10))
-	for _, p := range []*ebpf.Program{objs.BpfEnter, objs.BpfExit} {
-		if id, err := bpfutil.ProgramID(p); err == nil {
-			own[id] = true
-			rec.Footprint("bpf_prog_id", strconv.FormatUint(uint64(id), 10))
-		}
-	}
 
 	// Present in both kernel snapshots.
 	stable := make(map[uint32]bpfprogProgInfo)
@@ -178,17 +234,19 @@ func (*Cell) Run(ctx context.Context, env *core.Env, rec *core.Recorder) error {
 		})
 	}
 
-	events, err := tr.drain()
-	if err != nil {
-		return err
+	if tr != nil {
+		events, err := tr.drain()
+		if err != nil {
+			return err
+		}
+		// Each GET_NEXT_ID call we made, including the final -ENOENT, must be traced.
+		rec.Canary(fmt.Sprintf("zygarde's %d BPF_PROG_GET_NEXT_ID calls", len(enumerated)+1),
+			"raw sys_enter/sys_exit tracepoints", len(events) >= len(enumerated)+1)
+		checkEvents(rec, events, enumerated, stable)
 	}
-	// Each GET_NEXT_ID call we made, including the final -ENOENT, must be traced.
-	rec.Canary(fmt.Sprintf("zygarde's %d BPF_PROG_GET_NEXT_ID calls", len(enumerated)+1),
-		"raw sys_enter/sys_exit tracepoints", len(events) >= len(enumerated)+1)
-	checkEvents(rec, events, enumerated, stable)
 
 	// Audit what every program (hidden or not) is able to do.
-	auditHelpers(rec, env, stable, selfID, inv.attach)
+	auditHelpers(rec, env, stable, selfID, selfHelpers, inv.attach)
 
 	// Where each program is attached, who holds it, and what is pinned.
 	inv.report(env, rec, stable, enumSet, own, selfID)
@@ -217,15 +275,22 @@ type tracer struct {
 	rd    *ringbuf.Reader
 }
 
-// traceEnumeration attaches the raw sys_enter/sys_exit tracepoints.
-func traceEnumeration(objs *objects) (*tracer, error) {
+// traceEnumeration attaches the raw sys_enter/sys_exit tracepoints, and
+// records the programs as zygarde's own.
+func traceEnumeration(enter, exit *ebpf.Program, events *ebpf.Map, own map[uint32]bool, rec *core.Recorder) (*tracer, error) {
+	for _, p := range []*ebpf.Program{enter, exit} {
+		if id, err := bpfutil.ProgramID(p); err == nil {
+			own[id] = true
+			rec.Footprint("bpf_prog_id", strconv.FormatUint(uint64(id), 10))
+		}
+	}
 	t := &tracer{}
 	for _, tp := range []struct {
 		name string
 		prog *ebpf.Program
 	}{
-		{"tp_btf/sys_enter", objs.BpfEnter},
-		{"tp_btf/sys_exit", objs.BpfExit},
+		{"tp_btf/sys_enter", enter},
+		{"tp_btf/sys_exit", exit},
 	} {
 		l, err := link.AttachTracing(link.TracingOptions{Program: tp.prog})
 		if err != nil {
@@ -234,7 +299,7 @@ func traceEnumeration(objs *objects) (*tracer, error) {
 		}
 		t.links = append(t.links, l)
 	}
-	rd, err := ringbuf.NewReader(objs.EnumEvents)
+	rd, err := ringbuf.NewReader(events)
 	if err != nil {
 		t.Close()
 		return nil, core.WrapBPF("open ring buffer", err)
@@ -243,8 +308,11 @@ func traceEnumeration(objs *objects) (*tracer, error) {
 	return t, nil
 }
 
-// detach detaches the tracepoints.
+// detach detaches the tracepoints. A nil tracer does nothing.
 func (t *tracer) detach() {
+	if t == nil {
+		return
+	}
 	for _, l := range t.links {
 		l.Close()
 	}

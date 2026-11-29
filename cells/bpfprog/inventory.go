@@ -175,7 +175,7 @@ func (inv *inventory) report(env *core.Env, rec *core.Recorder, progs map[uint32
 		for _, h := range inv.holders(fdowner.Prog, selfID) {
 			held = held || h.TGID == self
 		}
-		rec.Canary(fmt.Sprintf("program #%d held by zygarde (process %d)", selfID, self), "process file tables (task_file iterator)", held)
+		rec.Canary(fmt.Sprintf("program #%d held by zygarde (process %d)", selfID, self), "process file tables ("+inv.table.View+")", held)
 	}
 
 	ids := make([]uint32, 0, len(progs))

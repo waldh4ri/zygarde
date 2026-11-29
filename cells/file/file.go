@@ -8,6 +8,7 @@ package file
 //go:generate go tool bpf2go -target amd64,arm64 -cflags "-Wall -Werror -Wno-missing-declarations" -type dirent_event file file.bpf.c -- -I../../bpf/include
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"github.com/waldh4ri/zygarde/internal/core"
 	"github.com/waldh4ri/zygarde/internal/fsutil"
 	"github.com/waldh4ri/zygarde/internal/kernel"
+	"github.com/waldh4ri/zygarde/internal/ktask"
 )
 
 // Cell lists sensitive directories in batches (under comm "ls" and with
@@ -51,7 +53,9 @@ func (*Cell) Description() string {
 }
 
 func (*Cell) Supported(env *core.Env) error {
-	if err := env.RequireBTFType("bpf_ringbuf", "BPF ring buffers (Linux 5.8+)"); err != nil {
+	// Without ring buffers (before Linux 5.8) the names go through a hash
+	// map; the kprobe needs BTF either way (CO-RE reads of its arguments).
+	if err := env.RequireBTF(); err != nil {
 		return err
 	}
 	if env.Lockdown == "confidentiality" {
@@ -90,26 +94,52 @@ func (c *Cell) Run(ctx context.Context, env *core.Env, rec *core.Recorder) error
 	if err := bpfutil.SetTarget(env, spec); err != nil {
 		return err
 	}
-	var objs objects
-	if err := bpfutil.Load(env, spec, &objs); err != nil {
-		return err
+	// The names the filesystem produces reach userspace through a ring buffer,
+	// or before Linux 5.8 a hash map (ktask.ForceEnv forces the map).
+	var prog *ebpf.Program
+	var drops *ebpf.Map
+	var source func() ([]string, error)
+	if ktask.Use(env, "bpf_ringbuf") {
+		var objs struct {
+			Prog    *ebpf.Program `ebpf:"on_filldir64_map"`
+			Names   *ebpf.Map     `ebpf:"names"`
+			Scratch *ebpf.Map     `ebpf:"key_scratch"`
+			Drops   *ebpf.Map     `ebpf:"drops"`
+		}
+		if err := bpfutil.Load(env, spec, &objs); err != nil {
+			return err
+		}
+		defer func() {
+			objs.Prog.Close()
+			objs.Names.Close()
+			objs.Scratch.Close()
+			objs.Drops.Close()
+		}()
+		prog, drops = objs.Prog, objs.Drops
+		source = func() ([]string, error) { return drainMap(objs.Names) }
+	} else {
+		var objs objects
+		if err := bpfutil.Load(env, spec, &objs); err != nil {
+			return err
+		}
+		defer objs.Close()
+		rd, err := ringbuf.NewReader(objs.Events)
+		if err != nil {
+			return core.WrapBPF("open ring buffer", err)
+		}
+		defer rd.Close()
+		prog, drops = objs.OnFilldir64, objs.Drops
+		source = func() ([]string, error) { return drain(rd) }
 	}
-	defer objs.Close()
-	if id, err := bpfutil.ProgramID(objs.OnFilldir64); err == nil {
+	if id, err := bpfutil.ProgramID(prog); err == nil {
 		rec.Footprint("bpf_prog_id", strconv.FormatUint(uint64(id), 10))
 	}
 
-	kp, err := link.Kprobe(symbol, objs.OnFilldir64, nil)
+	kp, err := link.Kprobe(symbol, prog, nil)
 	if err != nil {
 		return core.WrapBPF("attach kprobe "+symbol, err)
 	}
 	defer kp.Close()
-
-	rd, err := ringbuf.NewReader(objs.Events)
-	if err != nil {
-		return core.WrapBPF("open ring buffer", err)
-	}
-	defer rd.Close()
 
 	cf, err := canary.CreateFile(canary.ActiveFileDir())
 	if err != nil {
@@ -127,7 +157,7 @@ func (c *Cell) Run(ctx context.Context, env *core.Env, rec *core.Recorder) error
 	}
 	seenSystem := map[string]bool{}
 
-	l := lister{rd: rd, drops: objs.Drops}
+	l := lister{source: source, drops: drops}
 	remote := remoteMounts()
 	var skipped []string
 	listed, hidden, stashed := 0, 0, 0
@@ -225,8 +255,8 @@ func filldirSymbol(ks *kernel.Kallsyms) (string, bool) {
 
 // lister lists directories while recording what filldir64 produced.
 type lister struct {
-	rd    *ringbuf.Reader
-	drops *ebpf.Map // drops[0]: entries the BPF program could not record
+	source func() ([]string, error) // names recorded since the last call
+	drops  *ebpf.Map                // drops[0]: entries the BPF program could not record
 }
 
 // listBatch is how many entries are read per getdents64 round before the
@@ -235,7 +265,7 @@ type lister struct {
 const listBatch = 512
 
 func (l lister) list(dir string) (produced, returned map[string]bool, lost uint64, err error) {
-	if _, err := drain(l.rd); err != nil {
+	if _, err := l.source(); err != nil {
 		return nil, nil, 0, err
 	}
 	before := l.dropped()
@@ -252,7 +282,7 @@ func (l lister) list(dir string) (produced, returned map[string]bool, lost uint6
 			for _, n := range names {
 				returned[n] = true
 			}
-			got, derr := drain(l.rd)
+			got, derr := l.source()
 			if derr != nil {
 				return derr
 			}
@@ -366,6 +396,34 @@ func drain(rd *ringbuf.Reader) ([]string, error) {
 		}
 		names = append(names, string(b))
 	}
+}
+
+// drainMap returns the names in the hash map and empties it.
+func drainMap(m *ebpf.Map) ([]string, error) {
+	var key [256]byte
+	var val uint8
+	var keys [][256]byte
+	it := m.Iterate()
+	for it.Next(&key, &val) {
+		keys = append(keys, key)
+	}
+	if err := it.Err(); err != nil {
+		return nil, core.WrapBPF("read the names map", err)
+	}
+	names := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil, core.WrapBPF("empty the names map", err)
+		}
+		n := bytes.IndexByte(k[:], 0)
+		if n < 0 {
+			n = len(k)
+		}
+		if n > 0 {
+			names = append(names, string(k[:n]))
+		}
+	}
+	return names, nil
 }
 
 func scanDirs() []string {
