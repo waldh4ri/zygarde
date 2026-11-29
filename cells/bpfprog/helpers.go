@@ -6,6 +6,7 @@ package bpfprog
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,7 +66,11 @@ func resolveHelpers(insns asm.Instructions, ks *kernel.Kallsyms, callBase uint64
 // auditHelpers records programs that call helpers able to modify the system,
 // as well as fmod_ret / LSM programs attached to sensitive rootkit hook points
 // (which modify return values directly via R0 without calling a helper).
-func auditHelpers(rec *core.Recorder, env *core.Env, progs map[uint32]bpfprogProgInfo, selfID uint32, attach map[uint32][]attachment) {
+//
+// selfHelpers are helpers zygarde's own program selfID calls, under the names
+// the kernel may give them: finding one in that program's translated
+// instructions validates the decoding.
+func auditHelpers(rec *core.Recorder, env *core.Env, progs map[uint32]bpfprogProgInfo, selfID uint32, selfHelpers []string, attach map[uint32][]attachment) {
 	ks, err := env.Kallsyms()
 	if err != nil {
 		rec.Limit("Capabilities of loaded BPF programs not audited: %v", err)
@@ -128,9 +133,9 @@ func auditHelpers(rec *core.Recorder, env *core.Env, progs map[uint32]bpfprogPro
 		if id == selfID {
 			found := false
 			for _, h := range helpers {
-				found = found || h == "bpf_seq_write"
+				found = found || slices.Contains(selfHelpers, h)
 			}
-			rec.Canary(fmt.Sprintf("bpf_seq_write() call of program #%d", id), "translated instructions", found)
+			rec.Canary(fmt.Sprintf("%s() call of program #%d", selfHelpers[0], id), "translated instructions", found)
 			continue
 		}
 

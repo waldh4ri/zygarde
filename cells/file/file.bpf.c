@@ -74,3 +74,50 @@ int on_filldir64(struct pt_regs *ctx)
 	bpf_ringbuf_submit(e, 0);
 	return 0;
 }
+
+// ---------------------------------------------------------------------------
+// Kernels without ring buffers (before Linux 5.8): the same names go into a
+// hash map, which userspace reads and empties after each batch of entries.
+// ---------------------------------------------------------------------------
+
+struct name_key {
+	char name[MAX_NAME]; // the name, zero-padded
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct name_key);
+	__type(value, __u8);
+} names SEC(".maps");
+
+// The key is too large to build on the BPF stack comfortably.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct name_key);
+} key_scratch SEC(".maps");
+
+SEC("kprobe")
+int on_filldir64_map(struct pt_regs *ctx)
+{
+	const char *name = (const char *)PT_REGS_PARM2(ctx);
+	__u32 len = (__u32)PT_REGS_PARM3(ctx);
+	__u32 zero = 0;
+	__u8 one = 1;
+	struct name_key *k;
+
+	if (!is_target())
+		return 0;
+	if (len == 0 || len >= MAX_NAME)
+		return 0;
+	k = bpf_map_lookup_elem(&key_scratch, &zero);
+	if (!k)
+		return 0;
+	__builtin_memset(k, 0, sizeof(*k));
+	if (bpf_probe_read_kernel(k->name, len & (MAX_NAME - 1), name) ||
+	    bpf_map_update_elem(&names, k, &one, BPF_ANY))
+		count_drop();
+	return 0;
+}

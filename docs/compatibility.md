@@ -3,8 +3,25 @@
 ## Baseline
 
 - Linux, x86_64 or arm64, root privileges (see [Getting started](getting-started.md#requirements)).
-- Linux 5.8+ with BTF (`CONFIG_DEBUG_INFO_BTF=y`) for most Cells.
+- BTF (`CONFIG_DEBUG_INFO_BTF=y`, or `--btf`/`--btfhub`) for most Cells. Every Cell runs on Linux 5.8+; before 5.8 they read kernel memory where BPF iterators are missing (see [Kernels without BPF iterators](#kernels-without-bpf-iterators)). Tested down to 5.4.
 - Cells probe for the kernel features they need, checking BTF **types** rather than version numbers so distribution backports are honoured, and report SKIPPED with a reason when something is missing. `--btf <file>` supplies external BTF for kernels without `/sys/kernel/btf/vmlinux`, and `--btfhub` downloads it (see [Kernels without BTF](#kernels-without-btf)).
+
+## Kernels without BPF iterators
+
+BPF iterators (`iter/task`, `iter/task_file` in 5.8, `iter/bpf_prog` in 5.9) and ring buffers (5.8) are how most Cells read the kernel's tables. Where they are missing, the Cells read the same tables from kernel memory instead (`internal/ktask`, over the `kmem` reader: a kprobe that copies kernel memory with `bpf_probe_read_kernel()`), with offsets from BTF:
+
+| Cell | Read from memory |
+|------|------------------|
+| `hidden_process` | the global task list (`init_task.tasks`) and the process tree (every thread's `children`), threads from `signal->thread_head` |
+| `kernel_pointers` | zygarde's own file table and the operation tables behind each file |
+| `hidden_socket` (owners), `orphan_namespace` (descriptor pins) | every task's file table: `files->fdt`, the descriptors set in `open_fds`, then each file's `f_op`, `private_data` and inode |
+| `netfilter_hooks`, `orphan_namespace` | every task's namespaces: `nsproxy`, `cred->user_ns`, the PID namespace of `thread_pid` |
+| `hidden_ebpf_program` | the program table, `prog_idr` (an XArray, 4.20+); needs the `prog_idr` symbol, so `CONFIG_KALLSYMS_ALL` |
+| `hidden_file` | not memory: the names `filldir64` produces go through a hash map instead of a ring buffer |
+
+The results are converted to the iterators' records, so every check is the same. No kernel enumeration code runs, so a rootkit hooking `getdents`, `/proc` readdir or the PID lookup hides nothing from these views. `init_task` is found by walking up zygarde's own `real_parent` chain, so no kernel symbol is needed for the tasks; where `/proc/kallsyms` lists `init_task`, the two must agree.
+
+They need the initial PID namespace (they read init-namespace IDs) and a kernel that allows reading its memory (not `lockdown=confidentiality`). What still needs a newer kernel: the scheduler view of `hidden_process` (BTF-typed tracepoints, 5.5+), its mount-tree check (`iter/task`, 5.8+), and the check of `bpf()` results at syscall exit in `hidden_ebpf_program` (5.5+); each is a limitation where missing. `ZYGARDE_TASK_VIEW=memory` forces the memory views on newer kernels, to compare both.
 
 ## Kernels without BTF
 
@@ -29,21 +46,21 @@ The BTF goes to a private temporary directory and is removed after the scan. The
 | `altered_syscall_table` | x86_64; `CONFIG_KALLSYMS_ALL`; readable `/proc/kallsyms`; a kernel that still dispatches via `sys_call_table` (before 6.9, or not yet backported: 6.8.5, 6.6.26, 6.1.85, 5.15.154) |
 | `hook_inventory` | dynamic ftrace, tracefs (mounted privately if needed), not lockdown |
 | `inline_hook` | x86_64; Linux 5.2+ (read-only data maps); BTF |
-| `kernel_pointers` | BTF. With `iter/task_file` (Linux 5.8+), or before 5.8 zygarde's own file table read from kernel memory (initial PID namespace) |
+| `kernel_pointers` | BTF. `iter/task_file` (5.8+) or [kernel memory](#kernels-without-bpf-iterators) |
 | `hidden_kernel_module` | none for `/proc/modules`, `/sys/module` and module BTF; the kernel-memory views need BTF, `CONFIG_KALLSYMS_ALL`, readable `/proc/kallsyms` and not lockdown `confidentiality` (`mod_tree` also needs `CONFIG_MODULES_TREE_LOOKUP`, set with perf events or tracing) |
 | `usermode_helpers` | none for the `/proc/sys` and `/sys` view; the kernel-memory comparison needs `CONFIG_KALLSYMS_ALL`, readable `/proc/kallsyms` and not lockdown `confidentiality`; the programs are examined only when zygarde shares init's root directory (not from a container) |
 | `kernel_taint` | none |
-| `hidden_process` | BTF. With `iter/task` (Linux 5.8+), or before 5.8 a walk of the task list and process tree in kernel memory, which needs kernel symbols (`init_task`) and the initial PID namespace (`init_task.tasks` kfunc walk needs 6.7+, else skipped as a limitation; the mount-tree walk needs global BPF functions, 5.5+, and is a limitation if the verifier rejects it) |
-| `hidden_file` | BTF; Linux 5.8+ |
-| `hidden_ebpf_program` | BTF; `iter/bpf_prog`, Linux 5.9+ |
-| `hidden_socket` | none for the `/proc/net` and `sock_diag` views; BTF and Linux 5.8+ for the iterators; BTF for the ownership check (from kernel memory before 5.8) |
-| `netfilter_hooks` | BTF; netfilter. Namespaces through `iter/task` (Linux 5.8+), or before 5.8 from kernel memory (initial PID namespace). The canary BPF netfilter link needs 6.4+ |
+| `hidden_process` | BTF. `iter/task` (5.8+) or [kernel memory](#kernels-without-bpf-iterators) (`init_task.tasks` kfunc walk needs 6.7+, else skipped as a limitation; the mount-tree walk needs global BPF functions, 5.5+, and is a limitation if the verifier rejects it) |
+| `hidden_file` | BTF. Ring buffers (5.8+), or a hash map on older kernels |
+| `hidden_ebpf_program` | BTF. `iter/bpf_prog` (5.9+) or [kernel memory](#kernels-without-bpf-iterators) (`prog_idr`, needs `CONFIG_KALLSYMS_ALL` and 4.20+). Checking `bpf()` results at syscall exit needs BTF-typed raw tracepoints (5.5+) |
+| `hidden_socket` | none for the `/proc/net` and `sock_diag` views; BTF and Linux 5.8+ for the socket iterators; BTF for the ownership check (`iter/task_file` or [kernel memory](#kernels-without-bpf-iterators)) |
+| `netfilter_hooks` | BTF; netfilter. Namespaces through `iter/task` (5.8+) or [kernel memory](#kernels-without-bpf-iterators). The canary BPF netfilter link needs 6.4+ |
 | `userspace_hooks` | none; the comparison with the kernel's executable mappings needs BTF and `iter/task_vma`, Linux 5.12+ (RHEL 8's 4.18 has it). Package checks need dpkg or a SQLite rpm database |
-| `orphan_namespace` | BTF. With `iter/task` and `iter/task_file` (Linux 5.8+), or before 5.8 from kernel memory (initial PID namespace). Entering a network namespace held only by a socket needs `pidfd_getfd` (5.6+), otherwise its contents are not listed |
+| `orphan_namespace` | BTF. `iter/task` and `iter/task_file` (5.8+) or [kernel memory](#kernels-without-bpf-iterators). Entering a network namespace held only by a socket needs `pidfd_getfd` (5.6+), otherwise its contents are not listed |
 
 Kernel facts behind these, verified from source and the VM matrix:
 
-- `iter/task` since 5.8, `iter/bpf_prog` since 5.9.
+- `iter/task` and ring buffers since 5.8, `iter/bpf_prog` since 5.9; before that the [memory views](#kernels-without-bpf-iterators) stand in.
 - Kernels before 5.11 charge BPF memory to `RLIMIT_MEMLOCK`; Zygarde lifts it, and reports the problem if it cannot.
 - `bpf_get_ns_current_pid_tgid()` needs Linux 5.7. Without it Zygarde must be in the initial PID namespace (Ubuntu 20.04's 5.4 lacks it).
 - Kernels before 5.2 cannot load programs with `.rodata` maps (4.19): `inline_hook` is SKIPPED there.

@@ -19,13 +19,21 @@ type fileDirentEvent struct {
 	Name   [256]int8
 }
 
+type fileNameKey struct {
+	_    structs.HostLayout
+	Name [256]int8
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	fileMapDrops             = "drops"
 	fileMapEvents            = "events"
+	fileMapKeyScratch        = "key_scratch"
+	fileMapNames             = "names"
 	fileProgOnFilldir64      = "on_filldir64"
+	fileProgOnFilldir64Map   = "on_filldir64_map"
 	fileVarPidnsDev          = "pidns_dev"
 	fileVarPidnsIno          = "pidns_ino"
 	fileVarTargetTgid        = "target_tgid"
@@ -74,15 +82,18 @@ type fileSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type fileProgramSpecs struct {
-	OnFilldir64 *ebpf.ProgramSpec `ebpf:"on_filldir64"`
+	OnFilldir64    *ebpf.ProgramSpec `ebpf:"on_filldir64"`
+	OnFilldir64Map *ebpf.ProgramSpec `ebpf:"on_filldir64_map"`
 }
 
 // fileMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type fileMapSpecs struct {
-	Drops  *ebpf.MapSpec `ebpf:"drops"`
-	Events *ebpf.MapSpec `ebpf:"events"`
+	Drops      *ebpf.MapSpec `ebpf:"drops"`
+	Events     *ebpf.MapSpec `ebpf:"events"`
+	KeyScratch *ebpf.MapSpec `ebpf:"key_scratch"`
+	Names      *ebpf.MapSpec `ebpf:"names"`
 }
 
 // fileVariableSpecs contains global variables before they are loaded into the kernel.
@@ -115,14 +126,18 @@ func (o *fileObjects) Close() error {
 //
 // It can be passed to loadFileObjects or ebpf.CollectionSpec.LoadAndAssign.
 type fileMaps struct {
-	Drops  *ebpf.Map `ebpf:"drops"`
-	Events *ebpf.Map `ebpf:"events"`
+	Drops      *ebpf.Map `ebpf:"drops"`
+	Events     *ebpf.Map `ebpf:"events"`
+	KeyScratch *ebpf.Map `ebpf:"key_scratch"`
+	Names      *ebpf.Map `ebpf:"names"`
 }
 
 func (m *fileMaps) Close() error {
 	return _FileClose(
 		m.Drops,
 		m.Events,
+		m.KeyScratch,
+		m.Names,
 	)
 }
 
@@ -140,12 +155,14 @@ type fileVariables struct {
 //
 // It can be passed to loadFileObjects or ebpf.CollectionSpec.LoadAndAssign.
 type filePrograms struct {
-	OnFilldir64 *ebpf.Program `ebpf:"on_filldir64"`
+	OnFilldir64    *ebpf.Program `ebpf:"on_filldir64"`
+	OnFilldir64Map *ebpf.Program `ebpf:"on_filldir64_map"`
 }
 
 func (p *filePrograms) Close() error {
 	return _FileClose(
 		p.OnFilldir64,
+		p.OnFilldir64Map,
 	)
 }
 
