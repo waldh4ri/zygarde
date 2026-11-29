@@ -12,9 +12,9 @@ Cells run in the order below (`allCells` in `cmd/zygarde/main.go`). Select some 
 | 6 | [`hidden_kernel_module`](#hidden_kernel_module) | unlinked modules, boot persistence | 15 s | - |
 | 7 | [`usermode_helpers`](#usermode_helpers) | modprobe, core dump pipe and other programs the kernel runs as root, pointed elsewhere or hidden | 15 s | - (kernel-memory view: `CONFIG_KALLSYMS_ALL`) |
 | 8 | [`kernel_taint`](#kernel_taint) | taint without a visible module | 15 s | - |
-| 9 | [`hidden_process`](#hidden_process) | processes hidden from `/proc`, disguised processes, hidden or fileless tracers | 30 s | BTF (before 5.8: kernel symbols) |
-| 10 | [`hidden_file`](#hidden_file) | directory entries filtered from `getdents64` | 60 s | BTF, Linux 5.8+ |
-| 11 | [`hidden_ebpf_program`](#hidden_ebpf_program) | hidden or dangerous eBPF programs | 30 s | BTF, Linux 5.9+ |
+| 9 | [`hidden_process`](#hidden_process) | processes hidden from `/proc`, disguised processes, hidden or fileless tracers | 30 s | BTF |
+| 10 | [`hidden_file`](#hidden_file) | directory entries filtered from `getdents64` | 60 s | BTF |
+| 11 | [`hidden_ebpf_program`](#hidden_ebpf_program) | hidden or dangerous eBPF programs | 30 s | BTF (before 5.9: `CONFIG_KALLSYMS_ALL`) |
 | 12 | [`hidden_socket`](#hidden_socket) | sockets hidden from `netstat`/`ss`, packet sniffers | 30 s | - (iterators: BTF, Linux 5.8+; owners: BTF) |
 | 13 | [`netfilter_hooks`](#netfilter_hooks) | magic-packet netfilter hooks | 30 s | BTF, netfilter |
 | 14 | [`userspace_hooks`](#userspace_hooks) | `LD_PRELOAD`-style hooks, trojaned libraries, mappings hidden from `maps`, in-memory ELF images | 30 s | - (mapping comparison: BTF, Linux 5.12+) |
@@ -147,7 +147,7 @@ The kernel itself starts some programs as root, outside any session: `modprobe` 
 - **Kernel view**: what the filesystem produced, recorded by a kprobe on `filldir64`.
 - **Userspace view**: what `getdents64` returned.
 - Scope: sensitive directories (binaries, libraries, persistence locations, `/tmp`, `/dev/shm`, home directories), `/proc` and `/sys/module`.
-- Directories are read in batches so the ring buffer never overflows; lost events become a limitation. Directories on network or FUSE filesystems are skipped with a limitation, since an unreachable server would stall the scan.
+- The names reach userspace through a ring buffer, or a hash map on kernels without ring buffers (before 5.8). Directories are read in batches so neither overflows; lost names become a limitation. Directories on network or FUSE filesystems are skipped with a limitation, since an unreachable server would stall the scan.
 - **SUSPICIOUS when** an entry the filesystem produced is not returned to userspace; or, in system directories, on dot-entries:
   - `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/lib*`, `/usr/lib*` hold no dot-entries on a stock install (exceptions: `.build-id`, FIPS `.hmac` files, Gentoo `.keep*`). Others are observations, and SUSPICIOUS when they hold executables (Scales keeps a trojaned `sudo` in `/usr/bin/.local`), sit in a binary directory even without an executable, or are writable by anyone (HiddenWasp keeps the path of its library in `/usr/sbin/.ifup-local`). Small text files are quoted.
 - **Canary**: a file Zygarde creates must be produced by the filesystem and returned by `getdents64`.
@@ -156,7 +156,7 @@ The kernel itself starts some programs as root, outside any session: `modprobe` 
 
 Detects hidden eBPF programs and eBPF rootkits (LinkPro, Scales) that attach to syscall tracepoints, which do not go through ftrace.
 
-- **Kernel view**: BPF program iterator (including `tag`, `loaded_at`, `uid`), Zygarde's own `bpf()` calls traced at syscall exit, and the holders of every program and link read from every task's file table.
+- **Kernel view**: BPF program iterator (including `tag`, `loaded_at`, `uid`), or before 5.9 the program table `prog_idr` read from kernel memory, Zygarde's own `bpf()` calls traced at syscall exit (5.5+), and the holders of every program and link read from every task's file table.
 - **Userspace view**: `BPF_PROG_GET_NEXT_ID` and the pins of every BPF filesystem: each one mounted in zygarde's mount namespace and in the mount namespace of any running process (read through `/proc/<pid>/root`), wherever it is mounted.
 - **Attachment inventory**: where every program is attached, from BPF links (`BPF_LINK_GET_NEXT_ID`), BPF-running perf events (`BPF_TASK_FD_QUERY`), legacy `BPF_PROG_ATTACH` cgroups (`BPF_PROG_QUERY`), sk_msg and sk_skb programs attached to sockmaps and sockhashes (`BPF_PROG_QUERY` on the map, Linux 6.0+), `prog_array` tail-call maps, and interfaces (XDP and tc filters over netlink).
 - **SUSPICIOUS when**:
@@ -227,4 +227,4 @@ A namespace outlives its last process when a bind mount of its nsfs file (what `
   A network namespace held only by a socket is entered through that socket (`pidfd_getfd` and `SIOCGSKNS`, Linux 5.6+).
 - **SUSPICIOUS when** an orphan namespace exists, unless it looks like a leftover of a container runtime (then an observation): its only pin is a bind mount in `/run/netns`, `/var/run/netns`, `/run/docker/netns` or `/run/user/<uid>/(docker/|containers/)netns` (or `/run/snapd/ns` for a mount namespace), or a descriptor held by a runtime (`dockerd`, `containerd`, `containerd-shim*`, `runc`, `crun`, `conmon`, `podman`, `crio`, `kubelet`, `systemd`, `snapd`); no process holds a socket in it; and a network namespace has nothing but loopback and no listener. An `ip netns add` namespace with a device or a listener is therefore reported.
 - **Canary**: a network namespace created by a thread that then exits, kept alive only by a socket of Zygarde's own. The kernel socket view has to report it as an orphan.
-- Limitations: Linux 5.8+ (BTF and the BPF iterators). Namespaces held by something else than a mount, a descriptor or a socket (a BPF netns link, for instance) are not found. At most 256 orphans are entered per scan, within 18 s. Netfilter rules inside an orphan network namespace are not listed; the interface and listener checks usually give it away first.
+- Limitations: needs BTF; before 5.8 the members and descriptors come from [kernel memory](compatibility.md#kernels-without-bpf-iterators). Namespaces held by something else than a mount, a descriptor or a socket (a BPF netns link, for instance) are not found. At most 256 orphans are entered per scan, within 18 s. Netfilter rules inside an orphan network namespace are not listed; the interface and listener checks usually give it away first.

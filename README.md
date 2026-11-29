@@ -34,7 +34,7 @@ flowchart LR
 
 ## Quick start
 
-Needs Linux 5.8+ with BTF and root (`CAP_BPF`/`CAP_SYS_ADMIN`). Kernels without BTF can use `--btf <file>`, or `--btfhub` to download it from BTFHub.
+Needs root (`CAP_BPF`/`CAP_SYS_ADMIN`) and BTF: the kernel's own, or `--btf <file>` / `--btfhub` on kernels built without it. Every check runs on Linux 5.8+; older kernels (tested down to 5.4) run them by [reading kernel memory](docs/compatibility.md#kernels-without-bpf-iterators) where BPF iterators are missing.
 
 ```bash
 make build                # ./zygarde (Go only, no clang)

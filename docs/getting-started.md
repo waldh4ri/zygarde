@@ -6,7 +6,7 @@
 |---|---|
 | OS | Linux, x86_64 or arm64 |
 | Privileges | root, or `CAP_BPF`/`CAP_SYS_ADMIN` **in the initial user namespace** |
-| Kernel | 5.8+ with BTF (`CONFIG_DEBUG_INFO_BTF=y`) for most Cells. Older kernels run the Cells that do not need BTF and report the others as SKIPPED |
+| Kernel | BTF (`CONFIG_DEBUG_INFO_BTF=y`, or `--btf`/`--btfhub`) for most Cells. Linux 5.8+ runs every Cell; older kernels (tested down to 5.4) run them by [reading kernel memory](compatibility.md#kernels-without-bpf-iterators) where BPF iterators are missing. Without BTF, the Cells that need it report SKIPPED |
 | Runtime deps | none (static Go binary, no libc) |
 
 Zygarde refuses to start without the privileges and prints `zygarde needs CAP_BPF/CAP_SYS_ADMIN in the initial user namespace (try: sudo zygarde)`. Capabilities are read from `/proc/self/status`, so a container running as UID 0 with those capabilities dropped is correctly treated as unprivileged.
